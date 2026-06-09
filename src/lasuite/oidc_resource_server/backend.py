@@ -1,11 +1,14 @@
 """Resource Server Backend."""
 
+import hashlib
 import json
 import logging
+import time
 from json import JSONDecodeError
 
 from django.conf import settings
 from django.contrib import auth
+from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured, SuspiciousOperation
 from joserfc import jwe as jose_jwe
 from joserfc import jwt as jose_jwt
@@ -19,6 +22,14 @@ from . import utils
 from .clients import AuthorizationServerClient, JWTAuthorizationServerClient
 
 logger = logging.getLogger(__name__)
+
+# R4.a — Introspection cache settings (overridable via Django settings).
+# Default TTL ceiling: never cache an introspection response longer than 60s,
+# regardless of the token's own remaining lifetime. Subtract a 30s safety
+# margin from `exp` so a token that's about to expire isn't served stale.
+_DEFAULT_INTROSPECTION_CACHE_MAX_TTL = 60
+_DEFAULT_INTROSPECTION_CACHE_SAFETY_MARGIN = 30
+_INTROSPECTION_CACHE_KEY_PREFIX = "lasuite:intro:"
 
 
 class ResourceServerBackend:
@@ -86,16 +97,107 @@ class ResourceServerBackend:
         Its introspection response is a plain JSON object. Therefore, we use the draft RFC
         that extends RFC 7662 by returning a signed and encrypted JWT for stronger assurance that
         the authorization server issued the token introspection response.
+
+        R4.a — Results of the introspection round-trip are cached in the Django
+        `default` cache backend (LocMem in tests, Redis in prod) for a short
+        TTL = min(exp - now - safety_margin, max_ttl). The cache key is derived
+        from a SHA256 of the access token so the raw token never leaves
+        memory in cleartext form via the cache layer.
         """
         self.token_origin_audience = None  # Reset the token origin audience
+
+        user_info = self._get_user_info_cached(access_token)
+
+        raw_audience = user_info[settings.OIDC_RS_AUDIENCE_CLAIM]
+        # The audience claim is a scalar (e.g. ``client_id``) or a list (the ``aud``
+        # claim). Preserve a list as-is so callers can membership/intersection-test
+        # it; keep a scalar as a string for backward compatibility. (str(["a"]) would
+        # never match an allow-list — campus fix for OIDC_RS_AUDIENCE_CLAIM=aud.)
+        self.token_origin_audience = (
+            raw_audience if isinstance(raw_audience, list) else str(raw_audience)
+        )
+
+        return user_info
+
+    def _get_user_info_cached(self, access_token):
+        """
+        Return the verified user_info dict for ``access_token``, hitting the
+        Django cache when a fresh entry is present.
+
+        Cache miss → introspect + verify + cache. Cache hit → re-validate the
+        cached payload against the local claims registry on every read (cheap,
+        offline) so a payload whose token has already expired between two
+        calls cannot be reused.
+        """
+        cache_key = self._introspection_cache_key(access_token)
+        cached = cache.get(cache_key)
+        if cached is not None:
+            # The cache TTL is the dominant freshness gate, but we also
+            # re-validate `exp` defensively in case of clock drift / shared
+            # cache anomalies.
+            if not self._is_payload_still_fresh(cached):
+                cache.delete(cache_key)
+            else:
+                return cached
 
         jwt = self._introspect(access_token)
         claims = self._verify_claims(jwt)
         user_info = self._verify_user_info(claims)
 
-        self.token_origin_audience = str(user_info[settings.OIDC_RS_AUDIENCE_CLAIM])
+        ttl = self._compute_introspection_ttl(user_info)
+        if ttl > 0:
+            cache.set(cache_key, user_info, timeout=ttl)
 
         return user_info
+
+    @staticmethod
+    def _introspection_cache_key(access_token):
+        """Derive a cache key from the access token (SHA256, truncated)."""
+        digest = hashlib.sha256(access_token.encode("utf-8")).hexdigest()
+        # 16 hex chars = 64 bits of entropy — collision-resistant enough for a
+        # cache key while keeping the key short.
+        return f"{_INTROSPECTION_CACHE_KEY_PREFIX}{digest[:16]}"
+
+    @staticmethod
+    def _compute_introspection_ttl(payload):
+        """
+        Compute the cache TTL (seconds) for an introspection response.
+
+        TTL = min(exp - now - safety_margin, max_ttl), clamped to >= 0.
+        Returns 0 if the payload is already too close to expiry to be worth
+        caching.
+        """
+        max_ttl = getattr(
+            settings,
+            "OIDC_RS_INTROSPECTION_CACHE_MAX_TTL",
+            _DEFAULT_INTROSPECTION_CACHE_MAX_TTL,
+        )
+        margin = getattr(
+            settings,
+            "OIDC_RS_INTROSPECTION_CACHE_SAFETY_MARGIN",
+            _DEFAULT_INTROSPECTION_CACHE_SAFETY_MARGIN,
+        )
+        exp = payload.get("exp")
+        if exp is None:
+            # Without an `exp`, fall back to max_ttl (still short).
+            return max(0, int(max_ttl))
+        try:
+            remaining = int(exp) - int(time.time()) - int(margin)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, min(remaining, int(max_ttl)))
+
+    @staticmethod
+    def _is_payload_still_fresh(payload):
+        """Return True if the cached payload's `exp` claim is still in the future."""
+        exp = payload.get("exp")
+        if exp is None:
+            # No `exp` to validate against → trust the cache TTL alone.
+            return True
+        try:
+            return int(exp) > int(time.time())
+        except (TypeError, ValueError):
+            return False
 
     def get_or_create_user(self, access_token, id_token, payload):
         """

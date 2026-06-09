@@ -1,6 +1,7 @@
 """Test for the Resource Server (RS) Backend."""
 
 import json
+import time
 
 # pylint: disable=W0212
 from logging import Logger
@@ -596,6 +597,34 @@ def test_get_user_info_with_introspection_success(settings, resource_server_back
     assert resource_server_backend.token_origin_audience == "test_audience"
 
 
+@responses.activate
+def test_get_user_info_with_introspection_list_audience(settings, resource_server_backend):
+    """
+    A list ``aud`` claim is preserved as a list (not stringified) so callers can
+    membership/intersection-test it. Regression: ``str(["a", "b"])`` silently broke
+    list-audience checks (campus fix for OIDC_RS_AUDIENCE_CLAIM=aud).
+    """
+    settings.OIDC_RS_AUDIENCE_CLAIM = "aud"
+
+    responses.post(
+        "https://auth.server.com/introspect",
+        status=200,
+        body=json.dumps(
+            {
+                "iss": "https://auth.server.com",
+                "active": True,
+                "scope": "groups",
+                "aud": ["calendars", "account"],
+                "sub": "user123",
+            }
+        ),
+    )
+
+    resource_server_backend.get_user_info_with_introspection("access_token")
+
+    assert resource_server_backend.token_origin_audience == ["calendars", "account"]
+
+
 def test_introspect_invalid_json(resource_server_backend):
     """Test '_introspect' method with invalid JSON response."""
     resource_server_backend._authorization_server_client.get_introspection = Mock(return_value="invalid json {")
@@ -706,3 +735,139 @@ def test_improperly_configured_backend_token_origin_audience():
     """Test ResourceServerImproperlyConfiguredBackend has token_origin_audience attribute."""
     backend = ResourceServerImproperlyConfiguredBackend()
     assert backend.token_origin_audience is None
+
+
+# ---------------------------------------------------------------------------
+# R4.a — Introspection response caching
+# ---------------------------------------------------------------------------
+
+
+def _build_active_introspection_payload(exp_offset_seconds=300, audience="some_aud"):
+    """Build a minimal valid introspection response with an `exp` claim."""
+    import time as _time
+
+    return {
+        "iss": "https://auth.server.com",
+        "active": True,
+        "scope": "groups",
+        "client_id": audience,
+        "sub": "user123",
+        "exp": int(_time.time()) + exp_offset_seconds,
+    }
+
+
+@responses.activate
+def test_r4a_introspection_cache_miss_then_hit(resource_server_backend, settings):
+    """
+    Cache MISS → introspect endpoint called.
+    Cache HIT  → introspect endpoint NOT called (single AS round-trip).
+    """
+    settings.OIDC_RS_AUDIENCE_CLAIM = "client_id"
+    payload = _build_active_introspection_payload(exp_offset_seconds=300)
+    rsp = responses.post(
+        "https://auth.server.com/introspect",
+        status=200,
+        body=json.dumps(payload),
+    )
+
+    user_info_1 = resource_server_backend.get_user_info_with_introspection("access_token_42")
+    user_info_2 = resource_server_backend.get_user_info_with_introspection("access_token_42")
+
+    assert user_info_1["sub"] == "user123"
+    assert user_info_2["sub"] == "user123"
+    # The second call must be served from cache (no extra HTTP hit).
+    assert rsp.call_count == 1
+
+
+@responses.activate
+def test_r4a_introspection_cache_invalidated_when_token_expired(
+    resource_server_backend, settings
+):
+    """
+    Cache HIT but `exp` is in the past → entry is rejected and a fresh
+    introspection is performed.
+    """
+    settings.OIDC_RS_AUDIENCE_CLAIM = "client_id"
+    settings.OIDC_RS_INTROSPECTION_CACHE_SAFETY_MARGIN = 0
+    settings.OIDC_RS_INTROSPECTION_CACHE_MAX_TTL = 600
+
+    # First introspection: token still valid → cached.
+    payload_fresh = _build_active_introspection_payload(exp_offset_seconds=120)
+    payload_fresh["sub"] = "user-fresh"
+    responses.post(
+        "https://auth.server.com/introspect",
+        status=200,
+        body=json.dumps(payload_fresh),
+    )
+    user_info_1 = resource_server_backend.get_user_info_with_introspection("access_token_exp")
+    assert user_info_1["sub"] == "user-fresh"
+
+    # Now poison the cache with an already-expired payload by manually
+    # setting it (simulates clock drift / stale entry).
+    from django.core.cache import cache as _django_cache
+
+    cache_key = resource_server_backend._introspection_cache_key("access_token_exp")
+    expired_payload = dict(payload_fresh, exp=int(time.time()) - 10, sub="user-stale")
+    _django_cache.set(cache_key, expired_payload, timeout=600)
+
+    # Add a second mocked response that should now be hit (fresh introspect).
+    payload_new = _build_active_introspection_payload(exp_offset_seconds=300)
+    payload_new["sub"] = "user-new"
+    responses.post(
+        "https://auth.server.com/introspect",
+        status=200,
+        body=json.dumps(payload_new),
+    )
+
+    user_info_2 = resource_server_backend.get_user_info_with_introspection("access_token_exp")
+    # Stale entry must have been discarded → fresh fetch returns user-new.
+    assert user_info_2["sub"] == "user-new"
+
+
+@responses.activate
+def test_r4a_introspection_cache_no_exp_falls_back_on_max_ttl(
+    resource_server_backend, settings
+):
+    """
+    Payload without `exp` → TTL is bounded by `max_ttl` (we still cache, but
+    only for a short window). We verify by hitting the cache twice without
+    a new HTTP request.
+    """
+    settings.OIDC_RS_AUDIENCE_CLAIM = "client_id"
+    settings.OIDC_RS_INTROSPECTION_CACHE_MAX_TTL = 60
+
+    # Build payload WITHOUT `exp` claim.
+    payload = {
+        "iss": "https://auth.server.com",
+        "active": True,
+        "scope": "groups",
+        "client_id": "aud_xyz",
+        "sub": "user-no-exp",
+    }
+    rsp = responses.post(
+        "https://auth.server.com/introspect",
+        status=200,
+        body=json.dumps(payload),
+    )
+
+    resource_server_backend.get_user_info_with_introspection("tok_no_exp")
+    resource_server_backend.get_user_info_with_introspection("tok_no_exp")
+    assert rsp.call_count == 1
+
+
+def test_r4a_compute_ttl_clamps_to_max_ttl(resource_server_backend, settings):
+    """Direct unit test on the TTL math: huge `exp` is clamped to max_ttl."""
+    settings.OIDC_RS_INTROSPECTION_CACHE_MAX_TTL = 60
+    settings.OIDC_RS_INTROSPECTION_CACHE_SAFETY_MARGIN = 30
+
+    # exp far in the future → clamp to max_ttl
+    ttl = resource_server_backend._compute_introspection_ttl({"exp": int(time.time()) + 10_000})
+    assert ttl == 60
+
+    # exp imminent → returns 0 (don't bother caching)
+    ttl = resource_server_backend._compute_introspection_ttl({"exp": int(time.time()) + 5})
+    assert ttl == 0
+
+    # No exp → fall back to max_ttl
+    ttl = resource_server_backend._compute_introspection_ttl({})
+    assert ttl == 60
