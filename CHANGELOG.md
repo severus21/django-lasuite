@@ -8,6 +8,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Fixed
+
+- 🐛(resource-server) preserve a list audience claim instead of stringifying it
+  (`OIDC_RS_AUDIENCE_CLAIM=aud`); `str(["a","b"])` silently broke list-audience checks
+
 ## [0.0.26] - 2026-04-03
 
 ### Changed
