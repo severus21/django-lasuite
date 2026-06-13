@@ -745,3 +745,35 @@ def test_authentication_update_existing_user_with_sub(  # noqa: PLR0913
     else:
         assert f"Attempt to change immutable field 'sub' for user {db_user.pk}: existing-sub -> 123" in caplog.text
         assert user.sub == initial_sub
+
+
+# ---------------------------------------------------------------------------
+# C.2 — get_existing_user must not 500 on duplicate emails
+# ---------------------------------------------------------------------------
+
+
+def test_c2_get_existing_user_multiple_emails_returns_most_recent(settings, caplog):
+    """
+    Two users share the same email (case-insensitively): historically this
+    raised MultipleObjectsReturned → 500. We now log a WARNING and return
+    the most recent one (by date_joined when available, by -pk otherwise).
+    """
+    settings.OIDC_FALLBACK_TO_EMAIL_FOR_IDENTIFICATION = True
+
+    # The test User model uses an AbstractBaseUser without date_joined,
+    # so the implementation will fall back on -pk ordering. The later
+    # factory() call has the greater pk → that's "most recent".
+    older = factories.UserFactory(sub="older-sub", email="dup@example.com")
+    newer = factories.UserFactory(sub="newer-sub", email="DUP@example.com")
+
+    assert newer.pk > older.pk  # sanity: ordering invariant of the test setup
+
+    backend = OIDCAuthenticationBackend()
+
+    with caplog.at_level(logging.WARNING, logger="lasuite.oidc_login.backends"):
+        # No matching sub → fallback to email__iexact → MultipleObjectsReturned.
+        result = backend.get_existing_user("unknown-sub", "dup@example.com")
+
+    assert result is not None, "Expected a fallback user, got None"
+    assert result.pk == newer.pk
+    assert any("Multiple users share email" in r.message for r in caplog.records)

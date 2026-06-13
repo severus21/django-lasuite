@@ -8,7 +8,7 @@ import jwt
 import requests
 from cryptography.fernet import Fernet
 from django.conf import settings
-from django.core.exceptions import SuspiciousOperation
+from django.core.exceptions import FieldError, SuspiciousOperation
 from django.utils.http import parse_header_parameters
 from django.utils.translation import gettext_lazy as _
 from mozilla_django_oidc.auth import (
@@ -296,7 +296,15 @@ class OIDCAuthenticationBackend(MozillaOIDCAuthenticationBackend):
         return full_name or None
 
     def get_existing_user(self, sub, email):
-        """Fetch existing user by sub or email."""
+        """Fetch existing user by sub or email.
+
+        C.2 — `email` is **not** unique in upstream user models (it is a plain
+        `EmailField` in test_project and in most downstream apps), so the
+        fallback-by-email branch can hit ``MultipleObjectsReturned``. That
+        manifested in production as a 500. Treat the duplicates defensively:
+        log a WARNING (the DB needs cleanup) and return the most recently
+        joined user — closest to the identity the IdP is asserting now.
+        """
         try:
             return self.UserModel.objects.get(**{self.OIDC_USER_SUB_FIELD: sub})
         except self.UserModel.DoesNotExist:
@@ -305,6 +313,20 @@ class OIDCAuthenticationBackend(MozillaOIDCAuthenticationBackend):
                     return self.UserModel.objects.get(email__iexact=email)
                 except self.UserModel.DoesNotExist:
                     pass
+                except self.UserModel.MultipleObjectsReturned:
+                    logger.warning(
+                        "Multiple users share email %r — falling back to the "
+                        "most recent one. Database cleanup needed.",
+                        email,
+                    )
+                    queryset = self.UserModel.objects.filter(email__iexact=email)
+                    # Prefer ``date_joined`` if it exists (stock Django User),
+                    # otherwise fall back to primary key order (best-effort
+                    # "newest" proxy on slim custom user models).
+                    try:
+                        return queryset.order_by("-date_joined").first()
+                    except FieldError:
+                        return queryset.order_by("-pk").first()
         return None
 
     def update_user_if_needed(self, user, claims):
