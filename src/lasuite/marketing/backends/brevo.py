@@ -12,6 +12,35 @@ from .base import BaseBackend
 
 logger = logging.getLogger(__name__)
 
+# Attribute names that must never be logged in cleartext.
+# Brevo standard contact attributes carry first/last name and email, which are
+# direct identifiers (PII). The `attributes` dict can carry arbitrary fields
+# (often sensitive — phone, address, segmentation tags) so we redact it whole.
+_BREVO_REDACTED_KEYS = frozenset({"email", "EMAIL", "FIRSTNAME", "LASTNAME"})
+
+
+def _scrub_brevo_payload(payload):
+    """
+    Return a shallow copy of a Brevo contact payload with PII removed.
+
+    - top-level `email` / `EMAIL` / `FIRSTNAME` / `LASTNAME` → "***"
+    - `attributes` (free-form sub-dict) → "***" (we don't introspect the
+      values: contact attributes are project-defined and may carry arbitrary
+      sensitive fields).
+    Non-PII fields (`listIds`, `updateEnabled`, ...) are passed through.
+    """
+    if not isinstance(payload, dict):
+        return payload
+    scrubbed = {}
+    for key, value in payload.items():
+        if key in _BREVO_REDACTED_KEYS:
+            scrubbed[key] = "***"
+        elif key == "attributes":
+            scrubbed[key] = "***"
+        else:
+            scrubbed[key] = value
+    return scrubbed
+
 
 class BrevoBackend(BaseBackend):
     """
@@ -80,7 +109,7 @@ class BrevoBackend(BaseBackend):
             "attributes": attributes,
         }
 
-        print(payload)
+        logger.debug("Brevo create_or_update_contact payload: %s", _scrub_brevo_payload(payload))
 
         try:
             response = requests.post(
