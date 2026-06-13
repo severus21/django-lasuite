@@ -13,6 +13,7 @@ User = get_user_model()
 class UserViewSet(  # pylint: disable=too-many-ancestors
     ResourceServerMixin,
     mixins.ListModelMixin,
+    mixins.CreateModelMixin,
     viewsets.GenericViewSet,
 ):
     """User ViewSet dedicated to test the resource server."""

@@ -2,8 +2,26 @@
 
 import django
 import pytest
+from django.core.cache import cache as django_cache
 from django.core.files.storage.memory import InMemoryFileNode
 from packaging.version import parse
+
+
+@pytest.fixture(autouse=True)
+def _clear_django_cache():
+    """
+    Wipe the Django default cache between tests.
+
+    Required since R4.a (introspection result caching) and R4.b (jti replay
+    cache) hit the global LocMemCache backend in tests. Without this fixture,
+    a cached introspection from one test would leak into another and either
+    short-circuit the mocked HTTP response (false PASS) or mask an expected
+    error path (false FAIL — e.g. inactive-user tests serving a stale
+    "active": True payload).
+    """
+    django_cache.clear()
+    yield
+    django_cache.clear()
 
 
 @pytest.fixture(autouse=True)

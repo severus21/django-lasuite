@@ -386,3 +386,108 @@ def test_jwt_resource_server_authentication_class_inactive_user(  # pylint: disa
         HTTP_AUTHORIZATION=f"Bearer {build_authorization_bearer('some_token')}",
     )
     assert response.status_code == HTTP_400_BAD_REQUEST  # Suspicious operation
+
+
+# ---------------------------------------------------------------------------
+# R4.b — jti replay protection on mutating methods
+# ---------------------------------------------------------------------------
+
+
+def _configure_rs_settings(settings):
+    """Apply the shared RS settings used by every R4.b test."""
+    settings.OIDC_RS_CLIENT_ID = "some_client_id"
+    settings.OIDC_RS_CLIENT_SECRET = "some_client_secret"
+    settings.OIDC_OP_URL = "https://oidc.example.com"
+    settings.OIDC_VERIFY_SSL = False
+    settings.OIDC_TIMEOUT = 5
+    settings.OIDC_PROXY = None
+    settings.OIDC_OP_JWKS_ENDPOINT = "https://oidc.example.com/jwks"
+    settings.OIDC_OP_INTROSPECTION_ENDPOINT = "https://oidc.example.com/introspect"
+
+
+def _mock_introspection(jti=None):
+    """Register a mocked introspection endpoint with the given jti."""
+    import time as _time
+
+    payload = {
+        "iss": "https://oidc.example.com",
+        "aud": "some_client_id",
+        "sub": "very-specific-sub",
+        "client_id": "some_service_provider",
+        "scope": "openid groups",
+        "active": True,
+        "exp": int(_time.time()) + 300,
+    }
+    if jti is not None:
+        payload["jti"] = jti
+    responses.add(
+        responses.POST,
+        "https://oidc.example.com/introspect",
+        json=payload,
+    )
+
+
+@responses.activate
+def test_r4b_get_does_not_consume_jti(client, settings):
+    """R4.b — GET is idempotent: replay protection skipped, same token replayed → 200."""
+    _configure_rs_settings(settings)
+    _mock_introspection(jti="jti-get-1")
+    UserFactory(sub="very-specific-sub")
+
+    token = build_authorization_bearer("token-get")
+    r1 = client.get("/users/", HTTP_AUTHORIZATION=f"Bearer {token}")
+    r2 = client.get("/users/", HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    assert r1.status_code == HTTP_200_OK
+    assert r2.status_code == HTTP_200_OK
+
+
+@responses.activate
+def test_r4b_post_replay_rejected(client, settings):
+    """R4.b — first POST with a given jti is allowed; second POST → 401 Token replayed."""
+    _configure_rs_settings(settings)
+    _mock_introspection(jti="jti-post-replay")
+    UserFactory(sub="very-specific-sub")
+
+    token = build_authorization_bearer("token-post-replay")
+    r1 = client.post(
+        "/users/",
+        data={"email": "replay-1@example.com", "name": "x"},
+        HTTP_AUTHORIZATION=f"Bearer {token}",
+    )
+    assert r1.status_code in (200, 201)
+
+    r2 = client.post(
+        "/users/",
+        data={"email": "replay-2@example.com", "name": "y"},
+        HTTP_AUTHORIZATION=f"Bearer {token}",
+    )
+    assert r2.status_code == HTTP_401_UNAUTHORIZED
+
+
+@responses.activate
+def test_r4b_post_without_jti_is_allowed(client, settings, caplog):
+    """R4.b — payload without `jti` → skip silently + debug log; second POST also 2xx."""
+    import logging as _logging
+
+    _configure_rs_settings(settings)
+    _mock_introspection(jti=None)
+    UserFactory(sub="very-specific-sub")
+
+    token = build_authorization_bearer("token-no-jti")
+
+    with caplog.at_level(_logging.DEBUG, logger="lasuite.oidc_resource_server.authentication"):
+        r1 = client.post(
+            "/users/",
+            data={"email": "nojti-1@example.com", "name": "a"},
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        r2 = client.post(
+            "/users/",
+            data={"email": "nojti-2@example.com", "name": "b"},
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+
+    assert r1.status_code in (200, 201)
+    assert r2.status_code in (200, 201)
+    assert any("replay protection skipped" in rec.message for rec in caplog.records)

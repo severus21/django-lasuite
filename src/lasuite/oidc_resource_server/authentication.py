@@ -3,10 +3,13 @@
 import base64
 import binascii
 import contextlib
+import hashlib
 import logging
+import time
 from functools import cache
 
 from django.conf import settings
+from django.core.cache import cache as django_cache
 from django.core.exceptions import ImproperlyConfigured, SuspiciousOperation
 from django.utils.module_loading import import_string
 from mozilla_django_oidc.contrib.drf import OIDCAuthentication
@@ -18,6 +21,42 @@ from rest_framework.status import HTTP_401_UNAUTHORIZED
 from .backend import ResourceServerBackend, ResourceServerImproperlyConfiguredBackend
 
 logger = logging.getLogger(__name__)
+
+# R4.b — Replay protection for mutating HTTP methods. We deliberately exclude
+# GET/HEAD/OPTIONS (idempotent) to avoid blocking a user who navigates back to
+# a page within the token's lifetime, and to keep cache pressure low.
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_DEFAULT_JTI_REPLAY_MAX_TTL = 600  # cap the cache entry to 10 min by default
+_JTI_REPLAY_CACHE_KEY_PREFIX = "lasuite:seen:jti:"
+
+
+def _compute_jti_replay_ttl(payload):
+    """
+    Compute the cache TTL (seconds) for a jti replay-protection entry.
+
+    TTL = min(exp - now, max_ttl), clamped to >= 1 (cache.add(timeout=0)
+    is a no-op in some backends — we never want a successful add to
+    immediately evict).
+    """
+    max_ttl = getattr(
+        settings,
+        "OIDC_RS_JTI_REPLAY_MAX_TTL",
+        _DEFAULT_JTI_REPLAY_MAX_TTL,
+    )
+    exp = payload.get("exp")
+    if exp is None:
+        return max(1, int(max_ttl))
+    try:
+        remaining = int(exp) - int(time.time())
+    except (TypeError, ValueError):
+        return max(1, int(max_ttl))
+    return max(1, min(remaining, int(max_ttl)))
+
+
+def _jti_replay_cache_key(jti):
+    """Derive a cache key from a jti. SHA256[:16] keeps the key short."""
+    digest = hashlib.sha256(str(jti).encode("utf-8")).hexdigest()
+    return f"{_JTI_REPLAY_CACHE_KEY_PREFIX}{digest[:16]}"
 
 
 @cache
@@ -94,6 +133,34 @@ class ResourceServerAuthentication(OIDCAuthentication):
 
             # for all other http errors, just re-raise the exception.
             raise
+
+        # R4.b — Replay protection for mutating requests.
+        # Idempotent methods (GET/HEAD/OPTIONS) are skipped on purpose: a user
+        # navigating back to a page within the token lifetime would otherwise be
+        # spuriously rejected. For mutating methods, we require the introspected
+        # payload to expose a `jti` and reject any re-use within the cache TTL.
+        # A missing `jti` is logged at debug level and the request is allowed
+        # through (some authorization servers do not emit `jti`; treating that
+        # as a hard failure would break legitimate clients).
+        if request.method in _MUTATING_METHODS:
+            jti = user_info.get("jti") if isinstance(user_info, dict) else None
+            if jti:
+                ttl = _compute_jti_replay_ttl(user_info)
+                added = django_cache.add(_jti_replay_cache_key(jti), 1, timeout=ttl)
+                if not added:
+                    logger.warning(
+                        "Rejected replayed access token for %s %s (jti seen)",
+                        request.method,
+                        getattr(request, "path", "?"),
+                    )
+                    raise exceptions.AuthenticationFailed("Token replayed")
+            else:
+                logger.debug(
+                    "Mutating request without `jti` in introspection payload — "
+                    "replay protection skipped for %s %s",
+                    request.method,
+                    getattr(request, "path", "?"),
+                )
 
         try:
             user = self.backend.get_or_create_user(access_token, None, user_info)
