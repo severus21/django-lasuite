@@ -8,10 +8,21 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- ✨(resource-server) reject replayed access tokens on mutating requests via a
+  `jti` cache (`OIDC_RS_JTI_REPLAY_MAX_TTL`); GET/HEAD/OPTIONS exempt, missing
+  `jti` allowed through with a debug log
+
 ### Fixed
 
 - 🐛(resource-server) preserve a list audience claim instead of stringifying it
   (`OIDC_RS_AUDIENCE_CLAIM=aud`); `str(["a","b"])` silently broke list-audience checks
+- 🐛(marketing) scrub PII (email/first/last name + free-form `attributes`) from
+  the Brevo contact payload log; replace a leftover `print(payload)` with a
+  redacted `logger.debug`
+- 🐛(oidc) handle duplicate-email users in `get_existing_user` instead of raising
+  `MultipleObjectsReturned` (500); log a warning and return the most recent user
 
 ## [0.0.26] - 2026-04-03
 
